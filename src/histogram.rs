@@ -334,7 +334,7 @@ impl Histogram {
         let bin_w = (first.end - first.start).abs();
         let n = self.data.len() as f64;
         let scale = if self.normalized { 1.0 } else { n * bin_w };
-        let curve = self.kde_curve((span as usize * 2).max(8), self.kde_bandwidth);
+        let curve = self.kde_curve((span as usize * 4).max(16), self.kde_bandwidth);
         let (x0, x1) = (first.start, bins[bins.len() - 1].end);
         let mut canvas = Canvas::new(span, plot.height, self.marker);
         let (pw, ph) = (f64::from(canvas.px_w()), f64::from(canvas.px_h()));
@@ -349,6 +349,7 @@ impl Histogram {
             );
             if let Some(q) = prev {
                 canvas.line(q.0, q.1, p.0, p.1, color);
+                canvas.line(q.0, q.1 + 1, p.0, p.1 + 1, color);
             }
             prev = Some(p);
         }
@@ -364,11 +365,14 @@ impl Histogram {
                     continue;
                 }
                 if let Some(dst) = buf.cell_mut((x, y)) {
-                    if matches!(dst.symbol(), " " | "·" | "╌" | "─") && dst.bg == Color::Reset
-                    {
+                    let sym = dst.symbol();
+                    if matches!(sym, " " | "·" | "╌" | "─") {
+                        // keep a bar's background (gradient bodies are bg-filled spaces)
+                        let bg = dst.bg;
                         *dst = src;
-                    } else if dst.symbol() == "█" {
-                        // Curve inside a bar: dots on the bar's own color, no hole.
+                        dst.bg = bg;
+                    } else if sym == "█" {
+                        // Curve inside a bar: line on the bar's own color, no hole.
                         let bar = dst.fg;
                         *dst = src;
                         dst.bg = bar;
