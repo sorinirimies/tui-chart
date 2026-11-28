@@ -11,7 +11,7 @@
 //! - [`BoxPlot`], [`Waterfall`], [`Gantt`], [`DepthChart`], [`RenkoChart`], [`Treemap`]
 //! - [`Funnel`], [`Bullet`], [`PairedBars`], [`BubbleChart`], [`LollipopChart`], [`SlopeChart`], [`CalendarHeatmap`], [`ViolinChart`], [`VoronoiChart`], [`VoronoiTreemap`], [`RoseChart`], [`StackedAreaChart`], [`Sankey`]
 //! - [`RadialBar`], [`RingStack`] – concentric progress rings
-//! - [`Oscilloscope`], [`Spectrum`], [`DotMatrix`], [`RadarScope`], [`HexMap`] – instrument panels
+//! - [`Oscilloscope`] (ECG / pleth), [`VitalsPanel`], [`Spectrum`], [`DotMatrix`], [`RadarScope`], [`HexMap`] – instrument panels
 //! - [`ChartStack`] – stack charts with a shared gutter
 //! - [`PieChart`] / [`PieSlice`] – re-exported from the
 //!   [`tui-piechart`](https://crates.io/crates/tui-piechart) crate (default `piechart` feature;
@@ -162,8 +162,9 @@ pub use heatmap::{Gradient, Heatmap};
 pub use histogram::{Bin, Histogram};
 pub use indicator::{atr, bollinger, macd, rsi, stochastic, vwap};
 pub use instruments::{
-    Blip, DotMatrix, HexMap, Oscilloscope, RadarScope, Rhythm, Spectrum, blip_alpha, ecg_beat,
-    hex_center, hex_extent, jitter,
+    Blip, DotMatrix, HexMap, Oscilloscope, RadarScope, Rhythm, Spectrum, SweepBuffer, Vital,
+    VitalStatus, VitalsPanel, blip_alpha, ecg_beat, heart_rate, hex_center, hex_extent, jitter,
+    r_peaks,
 };
 pub use interact::{Click, Hit, HitKind, HitMap, Interaction, View};
 pub use line::{LegendPosition, LineChart, LineMode, Series};

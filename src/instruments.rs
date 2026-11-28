@@ -91,6 +91,96 @@ fn rhythm_sample(rhythm: Rhythm, bpm: f64, t: f64) -> f64 {
     }
 }
 
+/// Indices of R peaks: local maxima above `threshold`, at least `refractory`
+/// samples apart (the larger peak wins inside that window).
+pub fn r_peaks(samples: &[f64], threshold: f64, refractory: usize) -> Vec<usize> {
+    let mut peaks: Vec<usize> = Vec::new();
+    for i in 0..samples.len() {
+        let v = samples[i];
+        let fin = |x: f64| if x.is_finite() { x } else { f64::NEG_INFINITY };
+        let prev = if i > 0 {
+            fin(samples[i - 1])
+        } else {
+            f64::NEG_INFINITY
+        };
+        let next = samples.get(i + 1).copied().map_or(f64::NEG_INFINITY, fin);
+        if !(v.is_finite() && v > threshold && v >= prev && v > next) {
+            continue;
+        }
+        match peaks.last_mut() {
+            Some(last) if i - *last < refractory.max(1) => {
+                if v > samples[*last] {
+                    *last = i;
+                }
+            }
+            _ => peaks.push(i),
+        }
+    }
+    peaks
+}
+
+/// Heart rate in beats per minute from R-peak indices and the sample rate in
+/// Hz; `None` with fewer than two peaks or a bad rate.
+pub fn heart_rate(peaks: &[usize], sample_rate_hz: f64) -> Option<f64> {
+    if peaks.len() < 2 || !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return None;
+    }
+    let span = (peaks[peaks.len() - 1] - peaks[0]) as f64;
+    (span > 0.0).then(|| 60.0 * sample_rate_hz * (peaks.len() - 1) as f64 / span)
+}
+
+/// Live monitor buffer: each pushed sample overwrites the oldest slot at a
+/// moving cursor, like a bedside monitor. [`scope`](Self::scope) renders it
+/// with the sweep head at the cursor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepBuffer {
+    data: Vec<f64>,
+    pos: usize,
+}
+
+impl SweepBuffer {
+    /// A buffer of `len` samples (minimum 2), all zero.
+    pub fn new(len: usize) -> Self {
+        Self {
+            data: vec![0.0; len.max(2)],
+            pos: 0,
+        }
+    }
+
+    /// Write one sample (`-1..=1`) at the cursor and advance it.
+    pub fn push(&mut self, v: f64) {
+        self.data[self.pos] = v;
+        self.pos = (self.pos + 1) % self.data.len();
+    }
+
+    /// Cursor position (the next slot to be written).
+    pub fn cursor(&self) -> usize {
+        self.pos
+    }
+
+    /// Number of slots.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Always false: a buffer has at least two slots.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// The samples in slot order (not time order).
+    pub fn samples(&self) -> &[f64] {
+        &self.data
+    }
+
+    /// An [`Oscilloscope`] in sweep mode with the head at the cursor.
+    pub fn scope(&self) -> Oscilloscope {
+        Oscilloscope::new(self.data.iter().copied())
+            .sweep(true)
+            .phase(self.pos as f64 / (self.data.len() - 1) as f64)
+    }
+}
+
 /// Brightness `0..=1` of a radar blip at turn-fraction `blip` while the sweep is at
 /// `sweep`: full as the beam passes, fading over one revolution.
 pub fn blip_alpha(sweep: f64, blip: f64) -> f64 {
@@ -211,6 +301,9 @@ pub struct Oscilloscope {
     grid: bool,
     sweep: bool,
     noise: f64,
+    paper: Option<f64>,
+    mv_per_unit: f64,
+    calibration: bool,
     label: Option<String>,
     readout: Option<String>,
     color: Option<Color>,
@@ -259,6 +352,43 @@ impl Oscilloscope {
         Self::new((0..n).map(|i| rhythm_sample(rhythm, bpm, secs * i as f64 / n as f64)))
     }
 
+    /// The raw samples (`-1..=1`).
+    pub fn samples(&self) -> &[f64] {
+        &self.samples
+    }
+
+    /// A pulse-oximeter (SpO2 plethysmograph) wave: a sharp systolic upstroke,
+    /// a decay and a dicrotic notch, at `bpm` over `seconds`, sampled at `n` points.
+    pub fn pleth(bpm: f64, seconds: f64, n: usize) -> Self {
+        let bpm = if bpm.is_finite() {
+            bpm.clamp(20.0, 300.0)
+        } else {
+            60.0
+        };
+        let secs = if seconds.is_finite() {
+            seconds.clamp(0.5, 60.0)
+        } else {
+            6.0
+        };
+        let n = n.max(2);
+        Self::new((0..n).map(|i| {
+            let x = (secs * i as f64 / n as f64 * bpm / 60.0).rem_euclid(1.0);
+            let g = |c: f64, w: f64, a: f64| a * (-((x - c) / w).powi(2)).exp();
+            (g(0.2, 0.08, 1.0) + g(0.5, 0.07, 0.3)) * 1.3 - 0.55
+        }))
+    }
+
+    /// A trace from a live [`Stream`](crate::Stream) window; samples are
+    /// divided by `full_scale` (the stream value that reaches the top).
+    pub fn from_stream(stream: &crate::Stream, full_scale: f64) -> Self {
+        let fs = if full_scale.is_finite() && full_scale != 0.0 {
+            full_scale.abs()
+        } else {
+            1.0
+        };
+        Self::new(stream.iter().map(|v| v / fs))
+    }
+
     /// A sum of sines: `(frequency, amplitude)` partials over `n` samples.
     pub fn wave(partials: &[(f64, f64)], n: usize) -> Self {
         let n = n.max(2);
@@ -286,6 +416,26 @@ impl Oscilloscope {
         /// along it (position = `phase`), erasing a gap ahead and fading the
         /// older trace behind. Default off (the trace scrolls instead).
         sweep: bool
+    );
+
+    /// Draw ECG paper instead of the graticule: small boxes every 0.04 s /
+    /// 0.1 mV, large boxes every 0.2 s / 0.5 mV (25 mm/s, 10 mm/mV).
+    /// `window_seconds` is the time the full width represents.
+    pub fn paper(mut self, window_seconds: f64) -> Self {
+        self.paper = (window_seconds.is_finite() && window_seconds > 0.0).then_some(window_seconds);
+        self
+    }
+
+    /// Millivolts a sample of `1.0` stands for on the paper (default `1.5`).
+    pub fn mv_per_unit(mut self, mv: f64) -> Self {
+        self.mv_per_unit = if mv.is_finite() && mv > 0.0 { mv } else { 0.0 };
+        self
+    }
+
+    setter!(
+        /// Draw the standard 1 mV / 0.2 s calibration pulse at the left edge
+        /// (needs [`paper`](Self::paper)).
+        calibration: bool
     );
     setter!(
         /// Add reproducible electrical noise and baseline wander, `0..=1`
@@ -318,7 +468,64 @@ impl Oscilloscope {
         let p = pal(&self.theme, self.color);
         let mut g = Braille::new(inner.width, inner.height);
         let (w, h) = (g.dots_w(), g.dots_h());
-        if self.grid {
+        let mv_unit = if self.mv_per_unit > 0.0 {
+            self.mv_per_unit
+        } else {
+            1.5
+        };
+        let dots_per_mv = (h - 1.0) * 0.45 / mv_unit;
+        if let Some(secs) = self.paper {
+            let dots_per_s = (w - 1.0) / secs;
+            let small = darken(p.danger, 0.82);
+            let large = darken(p.danger, 0.55);
+            let mid = (h - 1.0) / 2.0;
+            // (spacing in dots, color, dot step) – small boxes only when legible
+            let sets = [(0.04, 0.1, small, 4.0), (0.2, 0.5, large, 2.0)];
+            for (ts, mvs, col, step) in sets {
+                let sx = ts * dots_per_s;
+                if sx >= 3.0 {
+                    let mut x = 0.0;
+                    while x < w {
+                        let mut y = 0.0;
+                        while y < h {
+                            g.plot(x.round(), y, col, 0);
+                            y += step;
+                        }
+                        x += sx;
+                    }
+                }
+                let sy = mvs * dots_per_mv;
+                if sy >= 3.0 {
+                    let mut k = 0.0;
+                    while mid + k < h || mid - k >= 0.0 {
+                        for y in [mid + k, mid - k] {
+                            if (0.0..h).contains(&y) {
+                                let mut x = 0.0;
+                                while x < w {
+                                    g.plot(x, y.round(), col, 0);
+                                    x += step;
+                                }
+                            }
+                        }
+                        k += sy;
+                    }
+                }
+            }
+            if self.calibration {
+                // clamp: absurd scales must not make the line walk millions of dots
+                let (x0, x1) = (2.0, (2.0 + 0.2 * dots_per_s).clamp(2.0, w));
+                let (yb, yt) = (mid, (mid - dots_per_mv).clamp(0.0, h - 1.0));
+                for (a, b) in [
+                    ((0.0, yb), (x0, yb)),
+                    ((x0, yb), (x0, yt)),
+                    ((x0, yt), (x1, yt)),
+                    ((x1, yt), (x1, yb)),
+                    ((x1, yb), (x1 + 2.0, yb)),
+                ] {
+                    g.line(a, b, p.fg, 2);
+                }
+            }
+        } else if self.grid {
             let major = mix(p.grid, p.fg, 0.4);
             for i in 0..=10 {
                 let x = ((w - 1.0) * f64::from(i) / 10.0).round();
@@ -928,6 +1135,280 @@ impl HexMap {
 
 instrument_common!(HexMap);
 
+// ──────────────────────────────── Vitals ────────────────────────────────
+
+/// Alarm state of a [`Vital`] against its range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VitalStatus {
+    /// Inside the range (or no range set).
+    Normal,
+    /// Below the lower limit.
+    Low,
+    /// Above the upper limit.
+    High,
+}
+
+/// One tile of a [`VitalsPanel`]: label, value, unit and alarm limits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vital {
+    label: String,
+    text: String,
+    value: Option<f64>,
+    unit: String,
+    range: Option<(f64, f64)>,
+    color: Option<Color>,
+}
+
+impl Vital {
+    /// A numeric vital shown with no decimals.
+    pub fn new(label: impl Into<String>, value: f64) -> Self {
+        Self {
+            label: label.into(),
+            text: if value.is_finite() {
+                format!("{value:.0}")
+            } else {
+                "--".into()
+            },
+            value: value.is_finite().then_some(value),
+            unit: String::new(),
+            range: None,
+            color: None,
+        }
+    }
+
+    /// A text vital with no alarm, e.g. blood pressure `"120/80"`.
+    pub fn text(label: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            text: text.into(),
+            value: None,
+            unit: String::new(),
+            range: None,
+            color: None,
+        }
+    }
+
+    /// Decimals of a numeric value (e.g. `1` for a temperature of `36.8`).
+    pub fn decimals(mut self, d: usize) -> Self {
+        if let Some(v) = self.value {
+            self.text = format!("{v:.d$}");
+        }
+        self
+    }
+
+    /// Unit shown under the value.
+    pub fn unit(mut self, unit: impl Into<String>) -> Self {
+        self.unit = unit.into();
+        self
+    }
+
+    /// Normal range `lo..=hi`; outside it the tile alarms.
+    pub fn range(mut self, lo: f64, hi: f64) -> Self {
+        self.range = (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi));
+        self
+    }
+
+    /// Color of the tile when normal.
+    pub fn color(mut self, c: Color) -> Self {
+        self.color = Some(c);
+        self
+    }
+
+    /// Current alarm state.
+    pub fn status(&self) -> VitalStatus {
+        match (self.value, self.range) {
+            (Some(v), Some((lo, _))) if v < lo => VitalStatus::Low,
+            (Some(v), Some((_, hi))) if v > hi => VitalStatus::High,
+            _ => VitalStatus::Normal,
+        }
+    }
+}
+
+/// 3-row glyph of the big-number font; `None` for unsupported characters.
+fn big_glyph(c: char) -> Option<[&'static str; 3]> {
+    Some(match c {
+        '0' => ["┌─┐", "│ │", "└─┘"],
+        '1' => [" ╷ ", " │ ", " ╵ "],
+        '2' => ["╶─┐", "┌─┘", "└─╴"],
+        '3' => ["╶─┐", " ─┤", "╶─┘"],
+        '4' => ["╷ ╷", "└─┤", "  ╵"],
+        '5' => ["┌─╴", "└─┐", "╶─┘"],
+        '6' => ["┌─╴", "├─┐", "└─┘"],
+        '7' => ["╶─┐", "  │", "  ╵"],
+        '8' => ["┌─┐", "├─┤", "└─┘"],
+        '9' => ["┌─┐", "└─┤", "╶─┘"],
+        '.' => [" ", " ", "▪"],
+        '-' => ["   ", "───", "   "],
+        '/' => ["  ╱", " ╱ ", "╱  "],
+        ' ' => [" ", " ", " "],
+        _ => return None,
+    })
+}
+
+/// A row of vital-sign tiles (HR, SpO2, BP, temperature, ...). Tiles with a
+/// range alarm when the value leaves it: the border and value turn red, and
+/// with [`phase`](Self::phase) they flash.
+///
+/// # Example
+///
+/// ```
+/// use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+/// use tui_chart::{Vital, VitalsPanel};
+///
+/// let panel = VitalsPanel::new([
+///     Vital::new("HR", 72.0).unit("bpm").range(50.0, 110.0),
+///     Vital::new("SpO2", 91.0).unit("%").range(94.0, 100.0),
+///     Vital::text("NIBP", "120/80").unit("mmHg"),
+///     Vital::new("TEMP", 36.8).decimals(1).unit("°C"),
+/// ]);
+/// let area = Rect::new(0, 0, 60, 7);
+/// let mut buf = Buffer::empty(area);
+/// panel.render(area, &mut buf);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct VitalsPanel {
+    vitals: Vec<Vital>,
+    phase: Option<f64>,
+    theme: Option<Theme>,
+    base: Option<Style>,
+    block: Option<Block<'static>>,
+}
+
+impl VitalsPanel {
+    /// A panel with one tile per vital, left to right.
+    pub fn new(vitals: impl IntoIterator<Item = Vital>) -> Self {
+        Self {
+            vitals: vitals.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Flash alarming tiles with a phase (`0..1`, wraps); `None` keeps them steady.
+    pub fn phase(mut self, phase: f64) -> Self {
+        self.phase = Some(phase);
+        self
+    }
+
+    fn render_into(&self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area);
+        let inner = theme::begin(&self.block, &self.theme, self.base, area, buf);
+        if inner.is_empty() || self.vitals.is_empty() {
+            return;
+        }
+        let p = pal(&self.theme, None);
+        let n = self.vitals.len() as u16;
+        let tile_w = inner.width / n;
+        if tile_w == 0 {
+            return;
+        }
+        let flash_on = self.phase.is_none_or(|ph| ph.rem_euclid(1.0) < 0.5);
+        for (i, v) in self.vitals.iter().enumerate() {
+            let x = inner.x + tile_w * i as u16;
+            let w = if i as u16 == n - 1 {
+                inner.right() - x
+            } else {
+                tile_w
+            };
+            let tile = Rect::new(x, inner.y, w, inner.height);
+            let status = v.status();
+            let alarm = status != VitalStatus::Normal;
+            let base_col = v.color.unwrap_or(p.primary);
+            let col = if alarm { p.danger } else { base_col };
+            let value_style = if alarm && !flash_on {
+                Style::default().fg(darken(col, 0.6))
+            } else {
+                Style::default()
+                    .fg(col)
+                    .add_modifier(ratatui::style::Modifier::BOLD)
+            };
+            let arrow = match status {
+                VitalStatus::Low => "▼",
+                VitalStatus::High => "▲",
+                VitalStatus::Normal => "",
+            };
+            let unit = if v.unit.is_empty() && arrow.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {}{}{} ",
+                    arrow,
+                    if arrow.is_empty() || v.unit.is_empty() {
+                        ""
+                    } else {
+                        " "
+                    },
+                    v.unit
+                )
+            };
+            let big: Option<Vec<[&str; 3]>> = v.text.chars().map(big_glyph).collect();
+            let big_w = big.as_ref().map_or(0, |g| {
+                g.iter()
+                    .map(|c| c[0].chars().count() + 1)
+                    .sum::<usize>()
+                    .saturating_sub(1)
+            });
+            if tile.height >= 5 && tile.width >= 6 {
+                // bordered tile with a big number
+                let bs = Style::default().fg(if alarm { p.danger } else { p.grid });
+                let bx = Block::bordered()
+                    .border_style(bs)
+                    .title(format!(" {} ", v.label))
+                    .title_style(Style::default().fg(p.fg));
+                let bx = if unit.is_empty() {
+                    bx
+                } else {
+                    bx.title_bottom(unit.clone())
+                };
+                let body = bx.inner(tile);
+                ratatui::widgets::Widget::render(bx, tile, buf);
+                let fits = usize::from(body.width) >= big_w;
+                if let Some(glyphs) = big.filter(|_| fits) {
+                    let top = body.y + body.height.saturating_sub(3) / 2;
+                    let mut cx = body.x + (body.width.saturating_sub(big_w as u16)) / 2;
+                    for g in glyphs {
+                        for (r, row) in g.iter().enumerate() {
+                            for (k, ch) in row.chars().enumerate() {
+                                if ch != ' ' {
+                                    put(buf, cx + k as u16, top + r as u16, ch, value_style);
+                                }
+                            }
+                        }
+                        cx += g[0].chars().count() as u16 + 1;
+                    }
+                } else {
+                    let len = v.text.chars().count().min(usize::from(body.width));
+                    let x = body.x + (body.width - len as u16) / 2;
+                    buf.set_stringn(x, body.y + body.height / 2, &v.text, len, value_style);
+                }
+            } else {
+                // compact: "LABEL value unit" on the middle row
+                let y = tile.y + tile.height / 2;
+                let line = format!("{} {}{}", v.label, v.text, unit.trim_end());
+                let max = usize::from(tile.width).saturating_sub(1);
+                buf.set_stringn(tile.x, y, &line, max, value_style);
+                if let Some(c) = buf.cell_mut((tile.x, y)) {
+                    c.set_style(Style::default().fg(p.fg));
+                }
+            }
+        }
+    }
+
+    theme_setter!(
+        /// Apply a [`Theme`].
+        theme
+    );
+    base_style_setter!(base);
+    block_setter!(block, 'static);
+}
+
+widget_impls!(VitalsPanel);
+#[cfg(feature = "theme")]
+impl tui_nuances::Themed for VitalsPanel {
+    fn apply_theme(self, theme: &tui_nuances::Theme) -> Self {
+        self.theme(theme)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,5 +1618,164 @@ mod tests {
         let noisy = || draw(Oscilloscope::ecg(2, 200).noise(1.0), 60, 12);
         assert_ne!(clean, noisy());
         assert_eq!(noisy(), noisy());
+    }
+
+    #[test]
+    fn r_peaks_and_heart_rate_recover_the_bpm() {
+        let o = Oscilloscope::ecg_bpm(90.0, 10.0, 2500); // 250 Hz
+        let peaks = r_peaks(&o.samples, 0.7, 50);
+        assert_eq!(peaks.len(), 15);
+        let hr = heart_rate(&peaks, 250.0).unwrap();
+        assert!((hr - 90.0).abs() < 2.0, "{hr}");
+        assert_eq!(heart_rate(&[3], 250.0), None);
+        assert_eq!(heart_rate(&peaks, 0.0), None);
+        assert!(r_peaks(&[], 0.5, 3).is_empty());
+        assert!(r_peaks(&[f64::NAN, 1.0, f64::NAN], 0.5, 3) == vec![1]);
+    }
+
+    #[test]
+    fn pleth_has_one_pulse_per_beat_with_a_notch() {
+        let v = Oscilloscope::pleth(60.0, 4.0, 800).samples;
+        assert_eq!(v.len(), 800);
+        let peaks = r_peaks(&v, 0.5, 100);
+        assert_eq!(peaks.len(), 4);
+        assert!(v.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn sweep_buffer_overwrites_at_the_cursor_and_scopes() {
+        let mut b = SweepBuffer::new(4);
+        for v in [0.1, 0.2, 0.3, 0.4, 0.5] {
+            b.push(v);
+        }
+        assert_eq!(b.samples(), &[0.5, 0.2, 0.3, 0.4]);
+        assert_eq!(b.cursor(), 1);
+        assert_eq!((b.len(), b.is_empty()), (4, false));
+        assert!(painted(&draw(b.scope(), 30, 8)) > 0);
+        assert_eq!(SweepBuffer::new(0).len(), 2);
+    }
+
+    #[test]
+    fn from_stream_scales_the_window() {
+        let mut st = crate::Stream::new(4);
+        for v in [0.0, 5.0, 10.0, -10.0] {
+            st.push(v);
+        }
+        let o = Oscilloscope::from_stream(&st, 10.0);
+        assert_eq!(o.samples, vec![0.0, 0.5, 1.0, -1.0]);
+        assert_eq!(Oscilloscope::from_stream(&st, 0.0).samples[1], 5.0);
+    }
+
+    #[test]
+    fn paper_replaces_the_graticule_and_calibration_adds_a_pulse() {
+        let plain = draw(Oscilloscope::new([0.0; 8]).grid(false), 80, 16);
+        let paper = draw(Oscilloscope::new([0.0; 8]).grid(false).paper(4.0), 80, 16);
+        assert!(painted(&paper) > painted(&plain) + 100);
+        let cal = draw(
+            Oscilloscope::new([0.0; 8])
+                .grid(false)
+                .paper(4.0)
+                .calibration(true),
+            80,
+            16,
+        );
+        assert_ne!(paper, cal);
+        // bad window / scale fall back, never panic
+        let _ = draw(
+            Oscilloscope::ecg(2, 100).paper(f64::NAN).mv_per_unit(-1.0),
+            40,
+            8,
+        );
+        let _ = draw(
+            Oscilloscope::ecg(2, 100).paper(1e-9).calibration(true),
+            40,
+            8,
+        );
+        for (w, h) in [(1, 1), (3, 2), (200, 60)] {
+            let _ = draw(Oscilloscope::ecg(2, 100).paper(6.0).calibration(true), w, h);
+        }
+    }
+
+    fn row_text(b: &Buffer, y: u16) -> String {
+        (0..b.area.width)
+            .map(|x| b[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn vital_status_follows_the_range() {
+        let v = Vital::new("HR", 72.0).range(50.0, 110.0);
+        assert_eq!(v.status(), VitalStatus::Normal);
+        assert_eq!(
+            Vital::new("HR", 30.0).range(50.0, 110.0).status(),
+            VitalStatus::Low
+        );
+        assert_eq!(
+            Vital::new("HR", 130.0).range(50.0, 110.0).status(),
+            VitalStatus::High
+        );
+        assert_eq!(Vital::new("HR", 130.0).status(), VitalStatus::Normal);
+        assert_eq!(
+            Vital::new("HR", f64::NAN).range(1.0, 2.0).status(),
+            VitalStatus::Normal
+        );
+        assert_eq!(
+            Vital::new("HR", 3.0).range(5.0, 1.0).status(),
+            VitalStatus::Normal
+        );
+        assert_eq!(Vital::text("BP", "120/80").status(), VitalStatus::Normal);
+    }
+
+    #[test]
+    fn vitals_panel_draws_big_numbers_and_alarms_in_red() {
+        let panel = VitalsPanel::new([
+            Vital::new("HR", 72.0).unit("bpm").range(50.0, 110.0),
+            Vital::new("SpO2", 88.0).unit("%").range(94.0, 100.0),
+            Vital::text("NIBP", "120/80").unit("mmHg"),
+            Vital::new("TEMP", 36.8).decimals(1).unit("C"),
+        ]);
+        let b = draw(panel.clone(), 120, 7);
+        let all: String = (0..7).map(|y| row_text(&b, y)).collect();
+        for want in ["HR", "SpO2", "NIBP", "TEMP", "bpm", "mmHg", "▼"] {
+            assert!(all.contains(want), "{want}");
+        }
+        assert!(all.contains('┌') && all.contains('╱'), "big digits drawn");
+        // the SpO2 value is red, the HR value is not
+        let red = |x0: u16, x1: u16| {
+            (0..7).any(|y| {
+                (x0..x1).any(|x| {
+                    b[(x, y)].fg == Color::Red && "┌│└─├┤╶╴╷╵".contains(b[(x, y)].symbol())
+                })
+            })
+        };
+        assert!(red(30, 60) && !red(1, 29));
+        // flashing: off-phase differs from on-phase, steady panel equals on-phase
+        let on = draw(panel.clone().phase(0.1), 120, 7);
+        let off = draw(panel.clone().phase(0.7), 120, 7);
+        assert_ne!(on, off);
+        assert_eq!(on, draw(panel, 120, 7));
+    }
+
+    #[test]
+    fn vitals_panel_compact_and_degenerate_sizes() {
+        let panel = VitalsPanel::new([
+            Vital::new("HR", 72.0).unit("bpm"),
+            Vital::new("SpO2", 97.0).unit("%"),
+        ]);
+        let b = draw(panel.clone(), 40, 1);
+        let t = row_text(&b, 0);
+        assert!(t.contains("HR 72") && t.contains("SpO2 97"), "{t:?}");
+        for (w, h) in [(0, 0), (1, 1), (3, 9), (5, 5), (200, 3)] {
+            let _ = draw(panel.clone(), w, h);
+        }
+        let _ = draw(VitalsPanel::new([]), 20, 5);
+        let _ = draw(
+            VitalsPanel::new([
+                Vital::text("X", "héllo ✓"),
+                Vital::new("Y", 1e12).decimals(3),
+            ]),
+            30,
+            6,
+        );
     }
 }

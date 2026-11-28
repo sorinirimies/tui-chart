@@ -34,7 +34,7 @@ Terminal chart widgets for [ratatui](https://ratatui.rs). Pie charts live in
 | `VoronoiChart` | Voronoi diagram family: nearest-site cells with value heatmap, categories / territories, k-NN regions, 4 metrics, farthest-site, weighted, Lloyd-relaxed, Delaunay overlay, distance shading, animation, probe site, axes, disc clip, stipple mosaics ([guide](docs/voronoi.md)) |
 | `VoronoiTreemap` | treemap with organic Voronoi cells: area ∝ value, nested groups, circle / hexagon outline = Voronoi pie ([guide](docs/voronoi.md)) |
 | `RadialBar` / `RingStack` | concentric progress rings (270° or full), legend with percentages |
-| `Oscilloscope` / `Spectrum` / `DotMatrix` / `RadarScope` / `HexMap` | instrument panels: ECG monitor (bpm, sinus / AFib / VFib / asystole, bedside sweep, noise, lead label and readout) and wave trace, equalizer with peak caps, LED dot matrix, sweeping radar scope, honeycomb heat map (animate with `.phase(t)`) |
+| `Oscilloscope` / `Spectrum` / `DotMatrix` / `RadarScope` / `HexMap` | instrument panels: ECG monitor (bpm, sinus / AFib / VFib / asystole, ECG paper grid, calibration pulse, bedside sweep with a live `SweepBuffer`, R-peak detection, pleth wave, noise), `VitalsPanel` tiles with alarm ranges, and wave trace, equalizer with peak caps, LED dot matrix, sweeping radar scope, honeycomb heat map (animate with `.phase(t)`) |
 | `HitMap` / `Interaction` | mouse interactivity for every chart: hover tooltips, click to pin, click a legend entry to hide a series |
 | `Funnel` | tapered stages, side labels, conversion % and drop-off (`.taper`, `.show_dropoff`) |
 | `Bullet` | value vs target over qualitative ranges |

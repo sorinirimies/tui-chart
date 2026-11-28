@@ -41,7 +41,12 @@ Sleep 2s
 Tab
 Sleep 2s
 Tab
-Sleep 2s
+Sleep 5s
+Type "r"
+Sleep 3s
+Type "r"
+Type "r"
+Sleep 3s
 
 Hide
 Type "q"
