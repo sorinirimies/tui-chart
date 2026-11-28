@@ -29,12 +29,66 @@ use std::f64::consts::TAU;
 
 /// One heartbeat-shaped period (`-1..=1`) for `x` in `0..1`: P wave, QRS spike, T wave.
 pub fn ecg_beat(x: f64) -> f64 {
+    ecg_beat_p(x, 0.18)
+}
+
+/// [`ecg_beat`] with an adjustable P-wave amplitude (`0` = no atrial activity).
+fn ecg_beat_p(x: f64, p_amp: f64) -> f64 {
     let g = |c: f64, w: f64, a: f64| a * (-((x - c) / w).powi(2)).exp();
-    g(0.18, 0.04, 0.18)
+    g(0.18, 0.04, p_amp)
         + g(0.36, 0.012, -0.22)
         + g(0.39, 0.012, 1.0)
         + g(0.42, 0.012, -0.35)
         + g(0.62, 0.06, 0.28)
+}
+
+/// Deterministic hash to `0..1`.
+fn hash01(i: u64) -> f64 {
+    let mut z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Cardiac rhythm of [`Oscilloscope::rhythm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rhythm {
+    /// Regular sinus rhythm: P, QRS, T at a steady rate.
+    #[default]
+    Sinus,
+    /// Atrial fibrillation: irregular R-R intervals, no P waves, a fibrillating baseline.
+    AFib,
+    /// Ventricular fibrillation: chaotic, no recognisable complexes.
+    VFib,
+    /// Asystole: flat line with faint drift.
+    Asystole,
+}
+
+/// ECG value at time `t` (seconds) for `rhythm` at `bpm`.
+fn rhythm_sample(rhythm: Rhythm, bpm: f64, t: f64) -> f64 {
+    let rr = 60.0 / bpm;
+    match rhythm {
+        Rhythm::Sinus => ecg_beat((t / rr).rem_euclid(1.0)),
+        Rhythm::AFib => {
+            // Beats at irregular, reproducible onsets (R-R 0.55..1.45 x nominal).
+            let k = (t / rr).floor() as i64;
+            let mut v = 0.04 * (t * 37.0).sin() + 0.03 * (t * 53.0 + 1.0).sin();
+            for b in (k - 2)..=(k + 1) {
+                let onset = b as f64 * rr + (hash01(b as u64) - 0.5) * 0.9 * rr;
+                let x = (t - onset) / (0.8 * rr);
+                if (0.0..1.0).contains(&x) {
+                    v += ecg_beat_p(x, 0.0);
+                }
+            }
+            v
+        }
+        Rhythm::VFib => {
+            let amp = 0.55 + 0.35 * (t * 1.3).sin();
+            amp * (t * TAU * 4.3 + 2.0 * (t * 1.7).sin()).sin() * 0.7
+                + 0.3 * (t * TAU * 6.1).sin() * (t * 0.9).cos()
+        }
+        Rhythm::Asystole => 0.02 * (t * 0.7).sin(),
+    }
 }
 
 /// Brightness `0..=1` of a radar blip at turn-fraction `blip` while the sweep is at
@@ -155,6 +209,10 @@ pub struct Oscilloscope {
     samples: Vec<f64>,
     phase: f64,
     grid: bool,
+    sweep: bool,
+    noise: f64,
+    label: Option<String>,
+    readout: Option<String>,
     color: Option<Color>,
     theme: Option<Theme>,
     base: Option<Style>,
@@ -176,6 +234,29 @@ impl Oscilloscope {
     pub fn ecg(beats: usize, n: usize) -> Self {
         let (beats, n) = (beats.max(1) as f64, n.max(2));
         Self::new((0..n).map(|i| ecg_beat((i as f64 / n as f64 * beats).fract())))
+    }
+
+    /// A heartbeat at `bpm` beats per minute over a window of `seconds`,
+    /// sampled at `n` points (so the screen shows `bpm / 60 * seconds` beats).
+    pub fn ecg_bpm(bpm: f64, seconds: f64, n: usize) -> Self {
+        Self::rhythm(Rhythm::Sinus, bpm, seconds, n)
+    }
+
+    /// A `rhythm` at `bpm` over `seconds`, sampled at `n` points.
+    /// `bpm` is clamped to `20..=300`, `seconds` to `0.5..=60`.
+    pub fn rhythm(rhythm: Rhythm, bpm: f64, seconds: f64, n: usize) -> Self {
+        let bpm = if bpm.is_finite() {
+            bpm.clamp(20.0, 300.0)
+        } else {
+            60.0
+        };
+        let secs = if seconds.is_finite() {
+            seconds.clamp(0.5, 60.0)
+        } else {
+            6.0
+        };
+        let n = n.max(2);
+        Self::new((0..n).map(|i| rhythm_sample(rhythm, bpm, secs * i as f64 / n as f64)))
     }
 
     /// A sum of sines: `(frequency, amplitude)` partials over `n` samples.
@@ -200,6 +281,29 @@ impl Oscilloscope {
         /// Show the graticule (default on).
         grid: bool
     );
+    setter!(
+        /// Bedside-monitor sweep: the trace stays put and a bright head moves
+        /// along it (position = `phase`), erasing a gap ahead and fading the
+        /// older trace behind. Default off (the trace scrolls instead).
+        sweep: bool
+    );
+    setter!(
+        /// Add reproducible electrical noise and baseline wander, `0..=1`
+        /// (default `0`, clean).
+        noise: f64
+    );
+
+    /// Small label in the top-left corner, e.g. the lead name (`"II"`).
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Right-aligned readout in the top-right corner, e.g. `"72 bpm"`.
+    pub fn readout(mut self, readout: impl Into<String>) -> Self {
+        self.readout = Some(readout.into());
+        self
+    }
     opt_setter!(
         /// Trace color.
         color: Color
@@ -245,18 +349,28 @@ impl Oscilloscope {
         }
         let n = self.samples.len();
         if n >= 2 {
-            let shift = (self.phase.rem_euclid(1.0) * n as f64) as usize;
+            let phase = self.phase.rem_euclid(1.0);
+            let shift = if self.sweep {
+                0
+            } else {
+                (phase * n as f64) as usize
+            };
+            let value = |src: usize| {
+                let s = self.samples[src % n];
+                let s = if s.is_finite() { s } else { 0.0 };
+                let noise = if self.noise > 0.0 {
+                    let wander = 0.12 * (src as f64 * 0.045).sin();
+                    (wander + (hash01(src as u64) - 0.5) * 0.25) * self.noise.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (s + noise).clamp(-1.0, 1.0)
+            };
             let pts: Vec<(f64, f64)> = (0..n)
                 .map(|i| {
-                    let s = self.samples[(i + shift) % n];
-                    let s = if s.is_finite() {
-                        s.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
                     (
                         (w - 1.0) * i as f64 / (n - 1) as f64,
-                        (h - 1.0) / 2.0 - s * (h - 1.0) * 0.45,
+                        (h - 1.0) / 2.0 - value(i + shift) * (h - 1.0) * 0.45,
                     )
                 })
                 .collect();
@@ -268,13 +382,28 @@ impl Oscilloscope {
                     let cy = (pts[i].1 / 4.0).max(0.0) as u16;
                     let rect = Rect::new(inner.x + cx, inner.y + cy, 1, 1).intersection(inner);
                     crate::interact::record_point(rect, 0, i, || {
-                        let s = self.samples[(i + shift) % n];
-                        (format!("sample {i}"), vec![format!("{s:.2}")])
+                        (
+                            format!("sample {i}"),
+                            vec![format!("{:.2}", value(i + shift))],
+                        )
                     });
                 }
             }
-            let halo = darken(p.primary, 0.6);
-            for pair in pts.windows(2) {
+            let head = phase * (n - 1) as f64;
+            for (i, pair) in pts.windows(2).enumerate() {
+                // Sweep: `age` 0 at the head, rising to 1 just ahead of it.
+                let (color, halo) = if self.sweep {
+                    let age = (head - i as f64).rem_euclid(n as f64) / n as f64;
+                    if age > 0.96 {
+                        continue; // erase bar ahead of the head
+                    }
+                    (
+                        darken(p.primary, 0.55 * age),
+                        darken(p.primary, 0.6 + 0.3 * age),
+                    )
+                } else {
+                    (p.primary, darken(p.primary, 0.6))
+                };
                 for dy in [-1.0, 1.0] {
                     g.line(
                         (pair[0].0, pair[0].1 + dy),
@@ -283,10 +412,39 @@ impl Oscilloscope {
                         1,
                     );
                 }
-                g.line(pair[0], pair[1], p.primary, 2);
+                g.line(pair[0], pair[1], color, 2);
+            }
+            if self.sweep {
+                let hi = (head.round() as usize).min(n - 1);
+                let (hx, hy) = pts[hi];
+                for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    g.plot(hx + dx, hy + dy, p.fg, 3);
+                }
             }
         }
         g.blit(inner, buf);
+        let w = usize::from(inner.width);
+        if let Some(l) = &self.label {
+            buf.set_stringn(
+                inner.x + 1,
+                inner.y,
+                l,
+                w.saturating_sub(1),
+                Style::default().fg(p.fg),
+            );
+        }
+        if let Some(r) = &self.readout {
+            let len = r.chars().count().min(w.saturating_sub(1));
+            buf.set_stringn(
+                inner.right().saturating_sub(len as u16 + 1).max(inner.x),
+                inner.y,
+                r,
+                len,
+                Style::default()
+                    .fg(p.primary)
+                    .add_modifier(ratatui::style::Modifier::BOLD),
+            );
+        }
     }
 }
 
@@ -918,5 +1076,66 @@ mod tests {
             draw(HexMap::new(3, []), w, h);
             draw(HexMap::new(1000, [1.0; 5]), w, h);
         }
+    }
+
+    fn count_peaks(o: Oscilloscope) -> usize {
+        let v = o.samples;
+        (1..v.len() - 1)
+            .filter(|&i| v[i] > 0.8 && v[i] >= v[i - 1] && v[i] > v[i + 1])
+            .count()
+    }
+
+    #[test]
+    fn bpm_sets_the_beat_count_for_the_window() {
+        // 60 bpm over 5 s = 5 beats, 120 bpm = 10 beats
+        assert_eq!(count_peaks(Oscilloscope::ecg_bpm(60.0, 5.0, 1000)), 5);
+        assert_eq!(count_peaks(Oscilloscope::ecg_bpm(120.0, 5.0, 1000)), 10);
+        // garbage input is clamped, not a panic
+        let _ = Oscilloscope::ecg_bpm(f64::NAN, f64::INFINITY, 0);
+        let _ = Oscilloscope::ecg_bpm(-5.0, -1.0, 1);
+    }
+
+    #[test]
+    fn afib_is_irregular_without_p_waves_and_asystole_is_flat() {
+        let r = Oscilloscope::rhythm(Rhythm::AFib, 80.0, 10.0, 2000).samples;
+        let peaks: Vec<usize> = (1..r.len() - 1)
+            .filter(|&i| r[i] > 0.7 && r[i] >= r[i - 1] && r[i] > r[i + 1])
+            .collect();
+        assert!(peaks.len() >= 5, "{}", peaks.len());
+        let gaps: Vec<usize> = peaks.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.iter().max() > gaps.iter().min(),
+            "R-R must vary: {gaps:?}"
+        );
+        let flat = Oscilloscope::rhythm(Rhythm::Asystole, 60.0, 5.0, 200).samples;
+        assert!(flat.iter().all(|v| v.abs() < 0.05));
+        let vf = Oscilloscope::rhythm(Rhythm::VFib, 60.0, 5.0, 400).samples;
+        assert!(vf.iter().any(|v| v.abs() > 0.3));
+    }
+
+    #[test]
+    fn sweep_erases_ahead_of_the_head_and_label_readout_render() {
+        let base = Oscilloscope::ecg(2, 200).grid(false).sweep(true);
+        let a = draw(base.clone().phase(0.25), 60, 12);
+        let b = draw(base.clone().phase(0.75), 60, 12);
+        assert_ne!(a, b);
+        assert!(painted(&a) > 0);
+        // the erase bar ahead of the head leaves columns blank
+        let full = draw(Oscilloscope::ecg(2, 200).grid(false), 60, 12);
+        assert!(painted(&a) < painted(&full));
+        let t = draw(base.label("II").readout("72 bpm"), 60, 12);
+        let row: String = (0..60).map(|x| t[(x, 0)].symbol().to_string()).collect();
+        assert!(
+            row.contains("II") && row.trim_end().ends_with("72 bpm"),
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn noise_changes_the_trace_deterministically() {
+        let clean = draw(Oscilloscope::ecg(2, 200), 60, 12);
+        let noisy = || draw(Oscilloscope::ecg(2, 200).noise(1.0), 60, 12);
+        assert_ne!(clean, noisy());
+        assert_eq!(noisy(), noisy());
     }
 }

@@ -1,5 +1,6 @@
 //! Instrument panels: Oscilloscope, Spectrum, DotMatrix, RadarScope, HexMap.
 //! Keys: Tab/→ next page · ← previous · t/T theme · q quit
+//! ECG page: r rhythm · +/- bpm · s sweep · n noise
 
 #[path = "common/mod.rs"]
 mod common;
@@ -11,7 +12,9 @@ use ratatui::{
     widgets::Block,
 };
 use std::time::Duration;
-use tui_chart::{Blip, DotMatrix, HexMap, Oscilloscope, RadarScope, Spectrum, Theme, jitter};
+use tui_chart::{
+    Blip, DotMatrix, HexMap, Oscilloscope, RadarScope, Rhythm, Spectrum, Theme, jitter,
+};
 
 struct State {
     theme: Theme,
@@ -19,7 +22,18 @@ struct State {
     t: f64,
     blips: Vec<Blip>,
     heat: Vec<f64>,
+    rhythm: usize,
+    bpm: f64,
+    sweep: bool,
+    noise: bool,
 }
+
+const RHYTHMS: [(Rhythm, &str); 4] = [
+    (Rhythm::Sinus, "sinus"),
+    (Rhythm::AFib, "AFib"),
+    (Rhythm::VFib, "VFib"),
+    (Rhythm::Asystole, "asystole"),
+];
 
 const PAGES: [&str; 5] = [
     "Oscilloscope",
@@ -42,6 +56,10 @@ fn main() -> anyhow::Result<()> {
             t: 0.0,
             blips,
             heat,
+            rhythm: 0,
+            bpm: 72.0,
+            sweep: true,
+            noise: true,
         },
         Duration::from_millis(60),
         |f, s| {
@@ -49,13 +67,25 @@ fn main() -> anyhow::Result<()> {
                 Layout::vertical([Constraint::Min(5), Constraint::Length(2)]).areas(f.area());
             let block = Block::bordered().title(format!(" {} ", PAGES[s.page]));
             match s.page {
-                0 => f.render_widget(
-                    Oscilloscope::ecg(3, 360)
-                        .phase(s.t * 0.15)
-                        .theme(s.theme.clone())
-                        .block(block),
-                    main,
-                ),
+                0 => {
+                    let (rhythm, name) = RHYTHMS[s.rhythm];
+                    let readout = match rhythm {
+                        Rhythm::Sinus | Rhythm::AFib => format!("{name} {:.0} bpm", s.bpm),
+                        _ => format!("{name} -- bpm"),
+                    };
+                    let phase = if s.sweep { s.t * 0.12 } else { s.t * 0.05 };
+                    f.render_widget(
+                        Oscilloscope::rhythm(rhythm, s.bpm, 6.0, 480)
+                            .sweep(s.sweep)
+                            .noise(if s.noise { 0.5 } else { 0.0 })
+                            .label("II  25 mm/s")
+                            .readout(readout)
+                            .phase(phase)
+                            .theme(s.theme.clone())
+                            .block(block),
+                        main,
+                    );
+                }
                 1 => {
                     let v: Vec<f64> = (0..24)
                         .map(|i| jitter(0.55 + 0.4 * ((i as f64) * 0.5).sin().abs(), i, s.t * 3.0))
@@ -89,12 +119,25 @@ fn main() -> anyhow::Result<()> {
                     main,
                 ),
             }
-            help(f, bar, " Tab next · ← prev · t/T theme · q quit");
+            if s.page == 0 {
+                help(
+                    f,
+                    bar,
+                    " r rhythm · +/- bpm · s sweep · n noise · Tab next · t/T theme · q quit",
+                );
+            } else {
+                help(f, bar, " Tab next · ← prev · t/T theme · q quit");
+            }
         },
         |s, key| {
             match key {
                 KeyCode::Tab | KeyCode::Right => s.page = (s.page + 1) % PAGES.len(),
                 KeyCode::Left => s.page = (s.page + PAGES.len() - 1) % PAGES.len(),
+                KeyCode::Char('r') => s.rhythm = (s.rhythm + 1) % RHYTHMS.len(),
+                KeyCode::Char('+' | '=') => s.bpm = (s.bpm + 8.0).min(220.0),
+                KeyCode::Char('-') => s.bpm = (s.bpm - 8.0).max(30.0),
+                KeyCode::Char('s') => s.sweep = !s.sweep,
+                KeyCode::Char('n') => s.noise = !s.noise,
                 KeyCode::Char('t') => s.theme = s.theme.next(),
                 KeyCode::Char('T') => s.theme = s.theme.prev(),
                 KeyCode::Char('q') | KeyCode::Esc => return true,

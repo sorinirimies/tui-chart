@@ -162,8 +162,8 @@ pub use heatmap::{Gradient, Heatmap};
 pub use histogram::{Bin, Histogram};
 pub use indicator::{atr, bollinger, macd, rsi, stochastic, vwap};
 pub use instruments::{
-    Blip, DotMatrix, HexMap, Oscilloscope, RadarScope, Spectrum, blip_alpha, ecg_beat, hex_center,
-    hex_extent, jitter,
+    Blip, DotMatrix, HexMap, Oscilloscope, RadarScope, Rhythm, Spectrum, blip_alpha, ecg_beat,
+    hex_center, hex_extent, jitter,
 };
 pub use interact::{Click, Hit, HitKind, HitMap, Interaction, View};
 pub use line::{LegendPosition, LineChart, LineMode, Series};

@@ -18,6 +18,19 @@ Enter
 Sleep 3s
 Show
 
+Sleep 3s
+Type "r"
+Sleep 3s
+Type "r"
+Sleep 2s
+Type "r"
+Sleep 1.5s
+Type "r"
+Type "+"
+Type "+"
+Type "+"
+Sleep 2s
+Type "s"
 Sleep 2s
 Tab
 Sleep 2s
