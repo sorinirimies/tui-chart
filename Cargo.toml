@@ -1,6 +1,6 @@
 [package]
 name = "tui-chart"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2024"
 authors = ["Sorin Irimies <sorinirimies@gmail.com>"]
 license = "MIT"
