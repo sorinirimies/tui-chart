@@ -37,6 +37,20 @@ use std::collections::BTreeMap;
 /// Marks a pixel that belongs to no cell (clipped away).
 const NONE: usize = usize::MAX;
 
+// Keep the same distance-tie order as the original stable sort: active-site
+// indices are collected in ascending order. Only the k nearest can get votes.
+fn nearest_sites(ds: &mut [(f64, usize)], k: usize) -> &[(f64, usize)] {
+    let n = k.min(ds.len());
+    // Tiny lists and large k are cheaper to sort in full.
+    if ds.len() > 32 && n < ds.len() / 2 {
+        ds.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ds[..n].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    } else {
+        ds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    &ds[..n]
+}
+
 /// A seed point of the diagram.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -653,16 +667,16 @@ impl VoronoiChart {
                         )
                     })
                     .collect();
-                ds.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let nearest = nearest_sites(&mut ds, self.knn);
                 let mut votes = vec![0usize; cats.len()];
-                for (_, k) in ds.iter().take(self.knn) {
+                for (_, k) in nearest {
                     if let Some(c) = cat_of[*k] {
                         votes[c] += 1;
                     }
                 }
                 let top = *votes.iter().max().unwrap_or(&0);
                 // ties go to the category of the nearest site
-                let win = ds
+                let win = nearest
                     .iter()
                     .filter_map(|(_, k)| cat_of[*k])
                     .find(|c| votes[*c] == top)
@@ -1174,6 +1188,39 @@ mod tests {
             set.len()
         };
         assert!(edges(false) > edges(true));
+    }
+
+    #[test]
+    fn knn_partial_selection_matches_stable_sort_with_ties() {
+        for len in [0, 1, 16, 33, 64, 129] {
+            // Some active indices are skipped, as for sites without categories.
+            // Repeat distances deliberately so ties can cross the k boundary.
+            let original: Vec<_> = (0..len)
+                .map(|i| (f64::from(((i * 13 + 7) % 9) as u32), i * 2))
+                .collect();
+            for k in [0, 2, 3, 10, 32, 63, 130] {
+                let mut reference = original.clone();
+                reference.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut actual = original.clone();
+                let nearest = nearest_sites(&mut actual, k);
+                assert_eq!(nearest, &reference[..k.min(len)], "len={len}, k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn knn_ties_favor_the_earliest_nearest_site() {
+        // Equal positions yield equal distances. With k=2, the first two
+        // categories tie on votes, and the earliest site must win.
+        let sites = (0..40).map(|i| {
+            VoronoiSite::new(format!("{i}"), 0.0, 0.0)
+                .category(if i % 2 == 0 { "a" } else { "b" })
+                .color(if i % 2 == 0 { RED } else { BLUE })
+        });
+        let chart = flat(VoronoiChart::new(sites).knn(2));
+        let buf = render(&chart, 40, 8);
+        assert_eq!(count_bg(&buf, BLUE), 0);
+        assert!(count_bg(&buf, RED) > 0);
     }
 
     #[test]

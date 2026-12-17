@@ -80,6 +80,9 @@ see [interactivity.md](interactivity.md).
 
 * Cost is `O(width · height · sites)` per frame (plus `relax` times that), so
   prefer a few hundred sites at most; `relax` is capped at 60.
+* For k-NN voting with many categorized sites and small `k`, rendering selects
+  the nearest sites without sorting the whole list. Equal distances keep input
+  order, and tied category votes go to the nearest site.
 * Sites with non-finite coordinates are skipped; NaN weights/values count as
   missing. Degenerate sizes render nothing instead of panicking.
 * `Monochrome` post-processing turns cell fills into shade glyphs as usual.
